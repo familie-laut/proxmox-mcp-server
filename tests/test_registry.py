@@ -22,6 +22,11 @@ REAL_ARGS = {
     "vnet": "vnet1",
     "zone": "zone1",
     "name": "pve-manager",
+    # HA resource and rule IDs end up in API paths and are checked.
+    "sid": "vm:100",
+    "rule": "keep-apart",
+    "resources": "vm:100,vm:101",
+    "nodes": "pve01:2,pve02",
 }
 
 
@@ -70,7 +75,10 @@ def test_schema_is_well_formed(tool):
 OS_DEPLOY = {"deploy_ubuntu_vm", "deploy_kali_vm", "deploy_pdm_vm", "deploy_windows11_vm"}
 
 
-@pytest.mark.parametrize("tool", [t for t in ALL if t.name not in OS_DEPLOY], ids=lambda t: t.name)
+# dry_run is dispatched by the server to another tool's handler; tests/test_dry_run.py covers it.
+@pytest.mark.parametrize(
+    "tool", [t for t in ALL if t.name not in OS_DEPLOY | {"dry_run"}], ids=lambda t: t.name
+)
 async def test_read_only_label_matches_http_methods(tool):
     """A tool labelled read-only must only GET; any other tool must send a write."""
     props = tool.input_schema.get("properties", {})
@@ -81,6 +89,8 @@ async def test_read_only_label_matches_http_methods(tool):
     if tool.name in ("pdm_task_status", "pdm_task_log", "pdm_stop_task"):
         # Datacenter Manager's own tasks use the Backup Server UPID format, with a task ID field.
         args["upid"] = "UPID:localhost:00001234:0000ABCD:00000001:6720F0A1:aptupdate::root@pam:"
+    if tool.name == "get_node_scan":
+        args["server"] = "nas.test"  # the first scan type, nfs, needs a server
     client = RecordingClient()
     try:
         await asyncio.wait_for(HANDLERS[tool.name].handle(tool.name, args, client), 2)
@@ -120,7 +130,9 @@ def test_unknown_toolset_is_an_error():
 def test_toolsets_limit_tools():
     tools, handlers = registry.build(["pools"], read_only=False)
     core = {d["name"] for m in registry.CORE for d in m.TOOLS}
-    assert {t.name for t in tools} == {d["name"] for d in registry.TOOLSETS["pools"].TOOLS} | core
+    # pools has write tools, so dry_run loads with it.
+    expected = {d["name"] for d in registry.TOOLSETS["pools"].TOOLS} | core | {"dry_run"}
+    assert {t.name for t in tools} == expected
     assert set(handlers) == {t.name for t in tools}
 
 
@@ -129,7 +141,9 @@ def test_read_only_mode_hides_writes():
     assert tools
     assert all(t.annotations.read_only_hint for t in tools)
     assert "list_vms" in handlers and "delete_vm" not in handlers
-    assert len(tools) == sum(registry.is_read_only(t.name) for t in ALL)
+    # dry_run only reads, but it checks writes, so it goes with them.
+    assert len(tools) == sum(registry.is_read_only(t.name) for t in ALL) - 1
+    assert "dry_run" not in handlers
 
 
 def test_agent_card_matches_registry():

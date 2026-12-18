@@ -12,6 +12,20 @@ OPT_BOOL = lambda desc: {"type": "boolean", "description": desc}  # noqa: E731
 NODE = {"type": "string", "description": "Node name (e.g. pve01)"}
 
 
+async def add_rule(client: ProxmoxClient, rules_path: str, data: dict[str, Any]) -> Any:
+    """Add a firewall rule at `pos`.
+
+    Proxmox puts every new rule on top and ignores `pos` when creating one, so the rule is
+    moved afterwards. Moving down, `moveto` lands one place above the number it is given.
+    """
+    data = dict(data)
+    pos = data.pop("pos", None)
+    result = await client.post(rules_path, data)
+    if pos not in (None, "") and int(pos) > 0:
+        await client.put(f"{rules_path}/0", {"moveto": int(pos) + 1})
+    return result
+
+
 TOOLS = [
     # --- Cluster firewall rules ---
     {
@@ -25,7 +39,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "type": OPT_STR("in or out"),
+                "type": OPT_STR("in, out or forward (forward needs the nftables firewall)"),
                 "action": OPT_STR("ACCEPT, DROP, or REJECT"),
                 "proto": OPT_STR("Protocol: tcp, udp, icmp, etc."),
                 "dport": OPT_STR("Destination port or range"),
@@ -35,7 +49,7 @@ TOOLS = [
                 "macro": OPT_STR("Macro name (e.g. SSH, HTTP, HTTPS)"),
                 "comment": OPT_STR("Rule comment"),
                 "enable": OPT_INT("Enable: 1 or 0"),
-                "pos": OPT_INT("Insert at position"),
+                "pos": OPT_INT("Position for the new rule, 0 being the top. Without it the rule goes on top"),
             },
             "required": ["type", "action"],
         },
@@ -47,7 +61,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "pos": OPT_INT("Rule position"),
-                "type": OPT_STR("in or out"),
+                "type": OPT_STR("in, out or forward (forward needs the nftables firewall)"),
                 "action": OPT_STR("ACCEPT, DROP, or REJECT"),
                 "proto": OPT_STR("Protocol"),
                 "dport": OPT_STR("Destination port"),
@@ -144,7 +158,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "group": OPT_STR("Security group name"),
-                "type": OPT_STR("in or out"),
+                "type": OPT_STR("in, out or forward (forward needs the nftables firewall)"),
                 "action": OPT_STR("ACCEPT, DROP, or REJECT"),
                 "proto": OPT_STR("Protocol"),
                 "dport": OPT_STR("Destination port"),
@@ -152,7 +166,7 @@ TOOLS = [
                 "dest": OPT_STR("Destination"),
                 "comment": OPT_STR("Comment"),
                 "enable": OPT_INT("Enable: 1 or 0"),
-                "pos": OPT_INT("Insert position"),
+                "pos": OPT_INT("Position for the new rule, 0 being the top. Without it the rule goes on top"),
             },
             "required": ["group", "type", "action"],
         },
@@ -303,7 +317,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "node": NODE,
-                "type": OPT_STR("in or out"),
+                "type": OPT_STR("in, out or forward (forward needs the nftables firewall)"),
                 "action": OPT_STR("ACCEPT, DROP, or REJECT"),
                 "proto": OPT_STR("Protocol"),
                 "dport": OPT_STR("Destination port"),
@@ -311,7 +325,7 @@ TOOLS = [
                 "dest": OPT_STR("Destination"),
                 "comment": OPT_STR("Comment"),
                 "enable": OPT_INT("Enable: 1 or 0"),
-                "pos": OPT_INT("Insert position"),
+                "pos": OPT_INT("Position for the new rule, 0 being the top. Without it the rule goes on top"),
             },
             "required": ["node", "type", "action"],
         },
@@ -354,6 +368,10 @@ TOOLS = [
                 "tcpflags": OPT_BOOL("Filter illegal TCP flags"),
                 "nf_conntrack_max": OPT_INT("Max connection tracking entries"),
                 "nf_conntrack_tcp_timeout_established": OPT_INT("TCP connection tracking timeout"),
+                "nftables": OPT_BOOL(
+                    "Use the nftables-based firewall (proxmox-firewall). Restart running guests after switching"
+                ),
+                "log_level_forward": OPT_STR("Log level for forwarded traffic (emerg to debug, or nolog)"),
                 "delete": OPT_STR("Keys to delete"),
                 "digest": OPT_STR("Config digest"),
             },
@@ -411,8 +429,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
         return await client.get("/cluster/firewall/rules")
 
     elif name == "add_cluster_firewall_rule":
-        data = dict(args.items())
-        return await client.post("/cluster/firewall/rules", data)
+        return await add_rule(client, "/cluster/firewall/rules", args)
 
     elif name == "update_cluster_firewall_rule":
         pos = args["pos"]
@@ -446,7 +463,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
     elif name == "add_firewall_group_rule":
         group = args["group"]
         data = {k: v for k, v in args.items() if k != "group"}
-        return await client.post(f"/cluster/firewall/groups/{group}", data)
+        return await add_rule(client, f"/cluster/firewall/groups/{group}", data)
 
     elif name == "delete_firewall_group_rule":
         params = {k: args[k] for k in ("digest",) if k in args}
@@ -499,7 +516,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
     elif name == "add_node_firewall_rule":
         node = args["node"]
         data = {k: v for k, v in args.items() if k != "node"}
-        return await client.post(f"/nodes/{node}/firewall/rules", data)
+        return await add_rule(client, f"/nodes/{node}/firewall/rules", data)
 
     elif name == "delete_node_firewall_rule":
         params = {k: args[k] for k in ("digest",) if k in args}

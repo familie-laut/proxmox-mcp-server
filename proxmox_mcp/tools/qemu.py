@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
+import httpx
+
 from ..client import ProxmoxClient
+from .firewall import add_rule
 
 NODE = {"type": "string", "description": "Node name (e.g. pve01)"}
 VMID = {"type": "integer", "description": "VM ID"}
@@ -99,6 +103,10 @@ TOOLS = [
                 "vmid": VMID,
                 "skiplock": OPT_BOOL("Skip lock check"),
                 "timeout": OPT_INT("Timeout in seconds"),
+                "sync-time-on-resume": OPT_BOOL(
+                    "Override the guest agent's sync-time-on-resume setting: sync the guest clock when starting a hibernated VM. "
+                    "Proxmox VE 9.3 or later"
+                ),
             },
             "required": ["node", "vmid"],
         },
@@ -184,6 +192,7 @@ TOOLS = [
                 "vmid": VMID,
                 "skiplock": OPT_BOOL("Skip lock check"),
                 "nocheck": OPT_BOOL("Skip check for lock"),
+                "sync-time-on-resume": OPT_BOOL("Override the guest agent's sync-time-on-resume setting for this call: sync the guest clock after the RAM state is restored. Proxmox VE 9.3 or later"),
             },
             "required": ["node", "vmid"],
         },
@@ -333,6 +342,7 @@ TOOLS = [
                 "vmid": VMID,
                 "snapname": OPT_STR("Snapshot name to roll back to"),
                 "start": OPT_BOOL("Start VM after rollback"),
+                "sync-time-on-resume": OPT_BOOL("Override the guest agent's sync-time-on-resume setting for this call: sync the guest clock after the RAM state is restored. Proxmox VE 9.3 or later"),
             },
             "required": ["node", "vmid", "snapname"],
         },
@@ -368,6 +378,9 @@ TOOLS = [
                 "force": OPT_BOOL("Allow migration even with local resources"),
                 "migration_type": OPT_STR("Migration type: secure, insecure, websocket"),
                 "migration_network": OPT_STR("CIDR of migration network"),
+                "with-conntrack-state": OPT_BOOL(
+                    "Live migration: carry the firewall's connection-tracking entries over, so established connections survive"
+                ),
             },
             "required": ["node", "vmid", "target"],
         },
@@ -475,7 +488,7 @@ TOOLS = [
             "properties": {
                 "node": NODE,
                 "vmid": VMID,
-                "type": OPT_STR("Rule type: in or out"),
+                "type": OPT_STR("Rule type: in, out or forward (forward needs the nftables firewall)"),
                 "action": OPT_STR("Action: ACCEPT, DROP, or REJECT"),
                 "proto": OPT_STR("Protocol: tcp, udp, icmp, etc."),
                 "dport": OPT_STR("Destination port or port range (e.g. 22 or 80:443)"),
@@ -484,7 +497,7 @@ TOOLS = [
                 "dest": OPT_STR("Destination address or CIDR"),
                 "comment": OPT_STR("Rule comment"),
                 "enable": OPT_INT("Enable rule: 1 or 0"),
-                "pos": OPT_INT("Insert at position"),
+                "pos": OPT_INT("Position for the new rule, 0 being the top. Without it the rule goes on top"),
             },
             "required": ["node", "vmid", "type", "action"],
         },
@@ -566,20 +579,26 @@ TOOLS = [
         "name": "vm_agent_exec",
         "description": (
             "Execute a program inside a VM via QEMU guest agent. Returns a PID; use "
-            "vm_agent_exec_status to retrieve completion status and captured output."
+            "vm_agent_exec_status to retrieve completion status and captured output. "
+            "There is no shell: put only the program in command and each argument in args "
+            '(command "df", args ["-h", "/"], not command "df -h /"). For pipes or redirects, '
+            'run a shell: command "/bin/sh", args ["-c", "docker ps | head"]. '
+            "Use ASCII text only; Proxmox VE can't pass other characters to the guest agent."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "node": NODE,
                 "vmid": VMID,
-                "command": OPT_STR("Program to execute inside the VM"),
+                "command": OPT_STR(
+                    "The program alone, a name or path with no arguments (e.g. df, /bin/sh, powershell.exe)"
+                ),
                 "args": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Program arguments, passed as separate arguments",
+                    "description": 'Program arguments, one per item (e.g. ["-h", "/"])',
                 },
-                "input-data": OPT_STR("Stdin data for the command"),
+                "input-data": OPT_STR("Stdin data for the command (ASCII only)"),
             },
             "required": ["node", "vmid", "command"],
         },
@@ -720,6 +739,56 @@ TOOLS = [
 ]
 
 
+# Proxmox VE can't pass non-ASCII text to the guest agent. Checked on PVE 9.3 (issue #165):
+# characters outside ASCII in command or args garble the request to the agent, whose parser then
+# stalls ("JSON parse error, stray '\uFFFD'") and every later agent call times out until the
+# parser is reset; in input-data they make Proxmox fail with "Wide character in subroutine entry".
+# The guest agent itself handles UTF-8 fine.
+_WINDOWS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+AGENT_EXEC_596 = (
+    "Proxmox dropped the request. That usually means the guest agent couldn't start the "
+    "program (for example, it isn't installed or isn't on the PATH), and Proxmox VE couldn't pass "
+    "back the agent's error text. Check that command names a program that exists in the guest, "
+    "with its arguments in args."
+)
+
+
+def _ascii_only(field: str, value: str) -> None:
+    for i, ch in enumerate(value):
+        if ord(ch) > 127:
+            raise ValueError(
+                f"vm_agent_exec: {field} has a non-ASCII character {ch!r} (U+{ord(ch):04X}) at "
+                f"position {i}. Proxmox VE can't pass non-ASCII text to the guest agent: it garbles "
+                "the request and can leave the agent unresponsive. Use plain ASCII, e.g. a straight "
+                "quote for a curly one and - for a dash; to produce other characters inside the "
+                "guest, write them as escapes the guest decodes (printf '\\342\\200\\224')."
+            )
+
+
+def agent_exec_command(args: dict[str, Any]) -> list[str]:
+    """The guest agent exec command list, or a ValueError the caller can act on."""
+    program = str(args["command"])
+    extra = [str(a) for a in args.get("args") or []]
+    if not program.strip():
+        raise ValueError("vm_agent_exec: command is empty; give the program to run")
+    if not extra and any(ch.isspace() for ch in program) and not _WINDOWS_PATH.match(program):
+        words = program.split()
+        raise ValueError(
+            f"vm_agent_exec: command {program!r} has spaces, but the guest agent runs it without "
+            "a shell, so it would look for a program with that whole name. Put the program alone "
+            f"in command and each argument in args: command {words[0]!r}, args {words[1:]!r}. "
+            "For shell syntax (pipes, redirects, quoting), use command '/bin/sh', "
+            f"args ['-c', {program!r}]."
+        )
+    _ascii_only("command", program)
+    for i, a in enumerate(extra):
+        _ascii_only(f"args[{i}]", a)
+    if "input-data" in args:
+        _ascii_only("input-data", str(args["input-data"]))
+    return [program, *extra]
+
+
 async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
     node = args.get("node", "")
     vmid = args.get("vmid", "")
@@ -757,7 +826,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
         return await client.get(f"{vm}/pending")
 
     elif name == "start_vm":
-        data = {k: args[k] for k in ("skiplock", "timeout") if k in args}
+        data = {k: args[k] for k in ("skiplock", "timeout", "sync-time-on-resume") if k in args}
         return await client.post(f"{vm}/status/start", data or None)
 
     elif name == "stop_vm":
@@ -781,7 +850,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
         return await client.post(f"{vm}/status/suspend", data or None)
 
     elif name == "resume_vm":
-        data = {k: args[k] for k in ("skiplock", "nocheck") if k in args}
+        data = {k: args[k] for k in ("skiplock", "nocheck", "sync-time-on-resume") if k in args}
         return await client.post(f"{vm}/status/resume", data or None)
 
     elif name == "create_vm":
@@ -817,9 +886,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
         return await client.get(f"{vm}/snapshot/{args['snapname']}/config")
 
     elif name == "rollback_vm_snapshot":
-        data = {}
-        if "start" in args:
-            data["start"] = args["start"]
+        data = {k: args[k] for k in ("start", "sync-time-on-resume") if k in args}
         return await client.post(f"{vm}/snapshot/{args['snapname']}/rollback", data or None)
 
     elif name == "delete_vm_snapshot":
@@ -866,7 +933,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
 
     elif name == "add_vm_firewall_rule":
         data = {k: v for k, v in args.items() if k not in ("node", "vmid")}
-        return await client.post(f"{vm}/firewall/rules", data)
+        return await add_rule(client, f"{vm}/firewall/rules", data)
 
     elif name == "delete_vm_firewall_rule":
         params = {}
@@ -892,11 +959,16 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
         return await client.get(f"{vm}/rrddata", params)
 
     elif name == "vm_agent_exec":
-        command = [args["command"], *args.get("args", [])]
+        command = agent_exec_command(args)
         exec_data: dict[str, Any] = {"command": command}
         if "input-data" in args:
             exec_data["input-data"] = args["input-data"]
-        return await client.post(f"{vm}/agent/exec", exec_data)
+        try:
+            return await client.post(f"{vm}/agent/exec", exec_data)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 596:
+                raise RuntimeError(f"{e}. {AGENT_EXEC_596}") from e
+            raise
 
     elif name == "vm_agent_exec_status":
         return await client.get(f"{vm}/agent/exec-status", {"pid": args["pid"]})

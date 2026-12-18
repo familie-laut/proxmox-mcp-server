@@ -13,8 +13,14 @@ from typing import Any
 import httpx
 from dotenv import load_dotenv
 
-# Load .env before reading the settings below; they are read once, at import time.
-load_dotenv()
+from . import gates, tlspin
+
+# Load .env before reading the settings below; they are read once, at import time. python-dotenv
+# looks for it upward from this package's folder, so a clone's .env applies wherever the server
+# is started from. PROXMOX_DOTENV=0 skips it: the environment alone configures the server (the
+# test suite and the lab smoke test use it, so a developer's real .env can't leak in).
+if os.getenv("PROXMOX_DOTENV", "1").strip().lower() not in ("0", "false", "no", "off"):
+    load_dotenv()
 
 PROXMOX_HOST = os.getenv("PROXMOX_HOST", "")
 PROXMOX_PORT = os.getenv("PROXMOX_PORT", "8006")
@@ -26,6 +32,14 @@ PROXMOX_VERIFY_SSL = os.getenv("PROXMOX_VERIFY_SSL", "false").lower() == "true"
 # The Proxmox cluster CA (/etc/pve/pve-root-ca.pem on any node). Set, it turns verification on
 # against that CA, so nodes with their default self-signed certificates can be verified.
 PROXMOX_CA_BUNDLE = os.getenv("PROXMOX_CA_BUNDLE", "")
+# The node certificate's SHA-256 fingerprint. Set, only that certificate is trusted (see tlspin).
+PROXMOX_TLS_FINGERPRINT = os.getenv("PROXMOX_TLS_FINGERPRINT", "")
+# Name to check the certificate against when PROXMOX_HOST is an address it doesn't name, e.g. a
+# Let's Encrypt certificate for pve01.example.com reached at 10.0.0.5. Unlike a pin, it survives
+# renewals.
+PROXMOX_TLS_NAME = os.getenv("PROXMOX_TLS_NAME", "")
+# Since 3.0 an unverified connection must be asked for by name; nothing set means refuse to start.
+PROXMOX_INSECURE_TLS = os.getenv("PROXMOX_INSECURE_TLS", "false").lower() == "true"
 PROXMOX_READ_ONLY = os.getenv("PROXMOX_READ_ONLY", "false").lower() == "true"
 
 # A "." or ".." segment would let a tool argument move the request to another endpoint
@@ -37,6 +51,23 @@ _UNSAFE_PATH = re.compile(r"(?:^|/)\.{1,2}(?:/|$)|[?#\\]")
 TICKET_LIFETIME = 90 * 60
 
 
+def user_problems(user: str, token_name: str) -> list[str]:
+    """Mistakes in the user and token name that Proxmox would only answer with a bare 401."""
+    problems = []
+    if "@" not in user:
+        problems.append(
+            f"PROXMOX_USER={user!r} has no realm. A Proxmox user is name@realm, e.g. root@pam "
+            "(a Linux user on the node) or mcp@pve (a Proxmox VE user). For an API token it's the "
+            "part before the ! in the token ID."
+        )
+    if "!" in token_name or "@" in token_name:
+        problems.append(
+            f"PROXMOX_TOKEN_NAME={token_name!r} looks like a whole token ID. It's only the part "
+            "after the !: for root@pam!mcp, PROXMOX_USER=root@pam and PROXMOX_TOKEN_NAME=mcp."
+        )
+    return problems
+
+
 def _validate_config() -> None:
     """Check the Proxmox VE settings. Without PROXMOX_HOST there is nothing to check: the
     server may be talking only to Proxmox Datacenter Manager (see server._validate_config)."""
@@ -44,6 +75,10 @@ def _validate_config() -> None:
         return
     if not PROXMOX_USER:
         print("Error: PROXMOX_HOST and PROXMOX_USER must be set", file=sys.stderr)
+        sys.exit(1)
+    problems = user_problems(PROXMOX_USER, PROXMOX_TOKEN_NAME)
+    if problems:
+        print("\n".join(f"Error: {p}" for p in problems), file=sys.stderr)
         sys.exit(1)
     use_token = PROXMOX_TOKEN_NAME and PROXMOX_TOKEN_VALUE
     use_password = PROXMOX_PASSWORD
@@ -76,23 +111,85 @@ def ca_context(ca_bundle: str, setting: str) -> ssl.SSLContext:
 def tls_verify() -> ssl.SSLContext | bool:
     """What the client checks the Proxmox certificate against.
 
-    PROXMOX_CA_BUNDLE: that CA file. PROXMOX_VERIFY_SSL=true: the system's trusted CAs.
-    Neither: nothing.
+    PROXMOX_CA_BUNDLE: that CA file. PROXMOX_TLS_FINGERPRINT: only that certificate (see
+    make_http_client). PROXMOX_INSECURE_TLS=true: nothing. Otherwise the system's trusted CAs;
+    with none of these set the server has already refused to start (see tls_problem).
     """
     if PROXMOX_CA_BUNDLE:
         return ca_context(PROXMOX_CA_BUNDLE, "PROXMOX_CA_BUNDLE")
-    return PROXMOX_VERIFY_SSL
+    if PROXMOX_TLS_FINGERPRINT:
+        return tlspin.unverified_context()  # the fingerprint is the check
+    if PROXMOX_INSECURE_TLS and not PROXMOX_VERIFY_SSL:
+        return tlspin.unverified_context()  # asked for by name; tls_warning says so at startup
+    return True
+
+
+def make_http_client(
+    verify: ssl.SSLContext | bool, timeout: float, host: str, fingerprint: str, setting: str
+) -> httpx.AsyncClient:
+    """An httpx client; with `fingerprint`, one that only talks to that certificate on `host`."""
+    client = httpx.AsyncClient(verify=verify, timeout=timeout)
+    if fingerprint:
+        tlspin.pin(client, host, tlspin.parse(fingerprint, setting), setting)
+    return client
+
+
+def tls_trust_set() -> bool:
+    """Whether the settings say how to check the Proxmox VE certificate."""
+    return bool(PROXMOX_CA_BUNDLE or PROXMOX_VERIFY_SSL or PROXMOX_TLS_FINGERPRINT)
+
+
+def tls_problem() -> str | None:
+    """Why the server must not start, when nothing says how to check the Proxmox VE certificate."""
+    if not PROXMOX_HOST or tls_trust_set() or PROXMOX_INSECURE_TLS:
+        return None
+    return unverified_tls_error(
+        product="Proxmox VE",
+        prefix="PROXMOX",
+        host=PROXMOX_HOST,
+        port=int(PROXMOX_PORT),
+        server_name=PROXMOX_TLS_NAME,
+        where="the node's System > Certificates, or run "
+        "`openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256` on it",
+        ca_hint="/etc/pve/pve-root-ca.pem from any node",
+    )
+
+
+def unverified_tls_error(
+    product: str, prefix: str, host: str, port: int, server_name: str, where: str, ca_hint: str
+) -> str:
+    """The startup error for a product whose certificate nothing checks, with the fingerprint the
+    host presents filled in when it can be read."""
+    seen = tlspin.fetch_fingerprint(host, port, server_name)
+    if seen:
+        pin = (
+            f"  {prefix}_TLS_FINGERPRINT={tlspin.pretty(seen)}\n"
+            f"      This is the certificate {host}:{port} presented just now. Confirm it under "
+            f"{where} before you trust it.\n"
+        )
+    else:
+        pin = (
+            f"  {prefix}_TLS_FINGERPRINT=AB:CD:...  (couldn't reach {host}:{port} to read it; see "
+            f"{where})\n"
+        )
+    return (
+        f"Error: nothing checks the {product} TLS certificate, so anyone on the network path could "
+        f"read the API token. Since 3.0 the server won't start like this. Set one of:\n"
+        f"{pin}"
+        f"  {prefix}_CA_BUNDLE=/path/to/ca.pem   (copy {ca_hint})\n"
+        f"  {prefix}_VERIFY_SSL=true             (a publicly trusted certificate)\n"
+        f"  {prefix}_INSECURE_TLS=true           (no check at all; not recommended)"
+    )
 
 
 def tls_warning() -> str | None:
-    """A startup warning when the Proxmox certificate isn't verified, else None."""
-    if not PROXMOX_HOST or PROXMOX_CA_BUNDLE or PROXMOX_VERIFY_SSL:
+    """A startup warning when PROXMOX_INSECURE_TLS turned verification off, else None."""
+    if not PROXMOX_HOST or tls_trust_set() or not PROXMOX_INSECURE_TLS:
         return None
     return (
-        "Warning: the Proxmox TLS certificate is not verified, so anyone on the network path "
-        "can read the API token or password. Set PROXMOX_CA_BUNDLE to the cluster CA "
-        "(/etc/pve/pve-root-ca.pem on any node), or PROXMOX_VERIFY_SSL=true for a publicly "
-        "trusted certificate."
+        "Warning: PROXMOX_INSECURE_TLS=true, so the Proxmox TLS certificate is not checked and "
+        "anyone on the network path can read the API token or password. Set "
+        "PROXMOX_TLS_FINGERPRINT or PROXMOX_CA_BUNDLE instead."
     )
 
 
@@ -109,7 +206,18 @@ def _network_error(
         what = "timed out"
     else:
         what = str(error).strip() or type(error).__name__
-    if "CERTIFICATE_VERIFY_FAILED" in what:
+    if "fingerprint mismatch" in what:
+        hint = (
+            f"This isn't the pinned certificate: if the node's certificate was renewed, update "
+            f"{prefix}_TLS_FINGERPRINT; otherwise something on the network path is answering instead."
+        )
+        if prefix == "PROXMOX":
+            hint += (
+                " A publicly trusted certificate (e.g. Let's Encrypt, renewed every 60 days) is "
+                "better checked by name: PROXMOX_VERIFY_SSL=true with PROXMOX_TLS_NAME set to the "
+                "name it was issued for, and no pin."
+            )
+    elif "CERTIFICATE_VERIFY_FAILED" in what:
         ca = "the cluster CA (/etc/pve/pve-root-ca.pem)" if prefix == "PROXMOX" else "its certificate"
         hint = (
             f"The certificate isn't trusted: set {prefix}_CA_BUNDLE to {ca}, and use a "
@@ -121,6 +229,16 @@ def _network_error(
             "address (a VPN can capture the traffic)."
         )
     return ConnectionError(f"Can't reach {product} at {where}: {what}. {hint}")
+
+
+def _tls_name_hint(error: ConnectionError, cause: Exception) -> ConnectionError:
+    """Name PROXMOX_TLS_NAME when the certificate is fine but doesn't name PROXMOX_HOST."""
+    if "mismatch" in str(cause) and "fingerprint" not in str(cause) and not PROXMOX_TLS_NAME:
+        return ConnectionError(
+            f"{error} The certificate doesn't name {PROXMOX_HOST}: set PROXMOX_TLS_NAME to a name "
+            "it does (e.g. the name a Let's Encrypt certificate was issued for)."
+        )
+    return error
 
 
 def _api_error(response: httpx.Response) -> httpx.HTTPStatusError:
@@ -145,13 +263,26 @@ def _api_error(response: httpx.Response) -> httpx.HTTPStatusError:
     message = f"{response.status_code} {response.reason_phrase} for {response.request.method} {response.request.url.path}"
     if detail:
         message += f": {detail}"
+    if "property is not defined in schema" in detail:
+        # Newer options (e.g. sync-time-on-resume, Proxmox VE 9.3) are refused by older nodes.
+        message += " (this Proxmox VE version doesn't have that option; it may need a newer release)"
     return httpx.HTTPStatusError(message, request=response.request, response=response)
 
 
 class ProxmoxClient:
     def __init__(self) -> None:
         self.base_url = f"https://{PROXMOX_HOST}:{PROXMOX_PORT}/api2/json"
-        self.client = httpx.AsyncClient(verify=tls_verify(), timeout=30.0)
+        # The handshake names PROXMOX_TLS_NAME when it's set, so that's the host the pin covers.
+        self.client = make_http_client(
+            tls_verify(),
+            30.0,
+            PROXMOX_TLS_NAME or PROXMOX_HOST,
+            PROXMOX_TLS_FINGERPRINT,
+            "PROXMOX_TLS_FINGERPRINT",
+        )
+        if PROXMOX_TLS_NAME:
+            # Connect to PROXMOX_HOST, but send and check the certificate against this name.
+            tlspin.check_as(self.client, PROXMOX_HOST, PROXMOX_TLS_NAME)
         self.ticket: str | None = None
         self.csrf_token: str | None = None
         self.token: str | None = None
@@ -175,7 +306,7 @@ class ProxmoxClient:
                 data={"username": PROXMOX_USER, "password": PROXMOX_PASSWORD},
             )
         except httpx.TransportError as e:
-            raise _network_error(e, self.base_url) from e
+            raise _tls_name_hint(_network_error(e, self.base_url), e) from e
         if response.is_error:
             raise _api_error(response)
         data = response.json()["data"]
@@ -214,6 +345,7 @@ class ProxmoxClient:
             )
         if _UNSAFE_PATH.search(path):
             raise PermissionError(f"Refusing {method} {path!r}: unsafe API path")
+        gates.check_request(method, path, data)
         if method not in ("GET", "POST", "PUT", "DELETE"):
             raise ValueError(f"Unsupported method: {method}")
         url = f"{self.base_url}{path}"
@@ -233,6 +365,13 @@ class ProxmoxClient:
             response = await self._send(method, url, data, files, timeout)
         if response.is_error:
             raise _api_error(response)
+        if not response.content:
+            # Some endpoints fail this way instead of with an error status, e.g. the journal
+            # reader when given options it can't combine. Say so rather than fail to parse JSON.
+            raise ValueError(
+                f"{response.status_code} for {method} {path}: Proxmox VE answered with an empty body, "
+                "which usually means it refused the combination of parameters sent"
+            )
         return response.json()
 
     async def _send(
@@ -257,7 +396,7 @@ class ProxmoxClient:
             else:
                 response = await self.client.delete(url, headers=headers, params=data)
         except httpx.TransportError as e:
-            raise _network_error(e, self.base_url) from e
+            raise _tls_name_hint(_network_error(e, self.base_url), e) from e
         return response
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:

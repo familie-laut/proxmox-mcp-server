@@ -2,9 +2,9 @@
 # Base images are pinned by digest; Dependabot (docker) keeps them current.
 
 # --- build: install the exact versions in uv.lock into /opt/venv ---
-FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS build
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.10@sha256:2bb3ebca0a796a155094a27773d290c4b074572e6107f171d88d086682fd2500 /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /bin/uv
 
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_COMPILE_BYTECODE=1 \
@@ -19,16 +19,19 @@ COPY proxmox_mcp ./proxmox_mcp
 RUN uv sync --locked --no-dev --no-editable
 
 # --- runtime ---
-FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 LABEL org.opencontainers.image.title="Proxmox MCP Server"
 LABEL org.opencontainers.image.description="MCP server for Proxmox VE management"
 LABEL org.opencontainers.image.source="https://github.com/ry-ops/proxmox-mcp-server"
 LABEL org.opencontainers.image.vendor="ry-ops"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+# Pull in Debian security fixes newer than the pinned base. curl isn't needed at runtime, and the
+# base image's own pip isn't either (the app runs from /opt/venv), so neither ships.
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip uninstall -y pip
 
 RUN groupadd -g 1001 proxmox && \
     useradd -u 1001 -g proxmox -s /bin/sh proxmox

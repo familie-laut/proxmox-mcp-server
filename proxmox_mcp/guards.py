@@ -29,6 +29,8 @@ _ALL_GUESTS_BY_DEFAULT = {
     "bulk_start_guests",
     "bulk_shutdown_guests",
     "bulk_migrate_guests",
+    "node_suspendall",
+    "bulk_suspend_guests",
 }
 # Guest IDs inside volume names: vm-100-disk-0, base-9000-disk-0, subvol-101-disk-0,
 # and backups such as vzdump-qemu-100-2026_10_30-01_00_00.vma.zst.
@@ -79,6 +81,8 @@ def targets(name: str, args: dict[str, Any]) -> set[int]:
     found |= _ids(args.get("target-vmid"))
     found |= _ids(args.get("vms"))
     found |= _ids(args.get("sid"))
+    if name in ("create_ha_rule", "update_ha_rule"):
+        found |= _ids(args.get("resources"))  # a rule can move or stop the guests it names
     for m in _VOLUME_ID.finditer(str(args.get("volume", ""))):
         found.add(int(m[1] or m[2]))
     extra = args.get("extra_config")
@@ -106,6 +110,11 @@ def check_args(name: str, args: dict[str, Any], schema: dict[str, Any] | None) -
     "999/../100" reached guest 100 while the protected-guest check saw no guest at all.
     """
     props = (schema or {}).get("properties", {})
+    missing = [k for k in (schema or {}).get("required", []) if args.get(k) in (None, "")]
+    if missing:
+        # Without this, a missing node built a path such as /nodes//lxc, and Proxmox answered
+        # with something else (the node index) instead of an error.
+        raise ValueError(f"{name} needs {', '.join(missing)}")
     for key, value in args.items():
         if props.get(key, {}).get("type") != "integer" or value is None:
             continue

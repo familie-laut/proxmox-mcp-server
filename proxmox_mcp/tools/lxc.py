@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..client import ProxmoxClient
+from .firewall import add_rule
 from . import lxc_console
 
 NODE = {"type": "string", "description": "Node name (e.g. pve01)"}
@@ -184,6 +185,12 @@ TOOLS = [
                 "storage": OPT_STR("Default storage for rootfs"),
                 "start": OPT_BOOL("Start container after creation"),
                 "description": OPT_STR("Container description"),
+                "entrypoint": OPT_STR("Command to run as init, with arguments (application containers, e.g. from an OCI image)"),
+                "env": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Runtime environment as KEY=value strings (application containers)",
+                },
             },
             "required": ["node", "ostemplate"],
         },
@@ -343,7 +350,7 @@ TOOLS = [
             "properties": {
                 "node": NODE,
                 "vmid": VMID,
-                "type": OPT_STR("Rule type: in or out"),
+                "type": OPT_STR("Rule type: in, out or forward (forward needs the nftables firewall)"),
                 "action": OPT_STR("Action: ACCEPT, DROP, or REJECT"),
                 "proto": OPT_STR("Protocol: tcp, udp, icmp, etc."),
                 "dport": OPT_STR("Destination port or range"),
@@ -352,7 +359,7 @@ TOOLS = [
                 "dest": OPT_STR("Destination address or CIDR"),
                 "comment": OPT_STR("Rule comment"),
                 "enable": OPT_INT("Enable: 1 or 0"),
-                "pos": OPT_INT("Insert at position"),
+                "pos": OPT_INT("Position for the new rule, 0 being the top. Without it the rule goes on top"),
             },
             "required": ["node", "vmid", "type", "action"],
         },
@@ -482,6 +489,8 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
 
     elif name == "create_container":
         data = {k: v for k, v in args.items() if k != "node"}
+        if isinstance(data.get("env"), list):
+            data["env"] = "\0".join(data["env"])  # Proxmox takes a NUL-separated list
         return await client.post(base, data)
 
     elif name == "clone_container":
@@ -532,7 +541,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
 
     elif name == "add_container_firewall_rule":
         data = {k: v for k, v in args.items() if k not in ("node", "vmid")}
-        return await client.post(f"{ct}/firewall/rules", data)
+        return await add_rule(client, f"{ct}/firewall/rules", data)
 
     elif name == "delete_container_firewall_rule":
         params = {}

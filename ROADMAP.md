@@ -1,8 +1,263 @@
 # Roadmap
 
+add composible/decomposible 3node pve test cluster
+
 Work we plan to do in an upcoming release. Items here are not scheduled yet.
 
+Getting ready for Proxmox VE 9's opt-in Linux 7.3 kernel has its own roadmap:
+[ROADMAP-KERNEL.md](ROADMAP-KERNEL.md).
+
 ## Planned
+
+### Live testing
+
+**Status:** steps 1 to 3 run on Proxmox VE 9.2.24 and 9.3.1 (the Windows 11 deploy is still open); steps 4 and 5 need a cluster. Four releases had shipped with unit tests only: the tests mock the Proxmox API,
+so they check what each tool sends but not what a real node does with it. This section lists what
+still needs a live run, in order. When an area passes, its status line elsewhere in this file says
+"verified live on Proxmox VE <version>", and what the run turns up ships as a patch release.
+
+**How we run it**
+
+- Reads first, then writes. Writes only touch throwaway guests, or the nested node from
+  [ROADMAP-KERNEL.md](ROADMAP-KERNEL.md) once it exists, never a production guest or node.
+- `PROXMOX_PROTECTED_VMIDS` covers every guest that isn't a test guest, and `PROXMOX_AUDIT_LOG`
+  is on, so each run leaves a record of what it called.
+- Every change gets undone in the same run: repositories, node settings and HA rules go back to
+  how they were, and test guests are deleted.
+- Each run notes the Proxmox VE version and kernel it ran on.
+
+**1. Reads from v2.15.0 to v2.17.0 (any node)**
+
+`get_node_kernel`, `get_node_apt_versions`, `get_node_apt_history`, `get_node_apt_repositories`,
+`get_node_config` with `property`, `get_ha_manager_status`, `list_ha_rules`, `get_ha_rule`, and
+`get_node_scan` for each storage type the lab has (NFS, CIFS, PBS, iSCSI, LVM, ZFS). Check that the
+outputs match what the web UI shows, and that `get_node_kernel` reports the running kernel correctly.
+
+First run, Nov 29, 2026, on Proxmox VE 9.2.24 (kernel 7.0.14-26-pve, one node, no HA), with a
+PVEAuditor token:
+
+- Verified live: `get_node_kernel`, `get_node_apt_versions` and `get_node_apt_repositories` match
+  the web UI (Summary, Updates, Repositories). `get_node_config` with and without `property`,
+  `get_ha_manager_status` and `list_ha_rules` return empty results, which is right for this node.
+- Fixed in the next release: `get_node_apt_history` gets 501 (9.2.24 has no such API), `get_node_scan`
+  gets 403 (needs `Datastore.Allocate`), and `get_node_apt_versions` now labels installed and
+  candidate versions.
+- Verified on 9.3.1 (Dec 2): `get_node_apt_history` returns the node's apt runs.
+- Still to run: `get_ha_rule`, which needs an
+  HA rule; and `get_node_scan` for each storage type, with a token that has `Datastore.Allocate`
+  on `/storage` and the NFS, CIFS, PBS and iSCSI servers to scan.
+
+**2. Deploy tools from v2.14.0 (one node, throwaway guests)**
+
+`list_os_images`, then `deploy_pdm_vm` (item 2 in [ROADMAP-KERNEL.md](ROADMAP-KERNEL.md)), then
+`deploy_ubuntu_vm`, `deploy_kali_vm` and `deploy_windows11_vm` (needs a Windows 11 ISO on
+storage). Each must end reachable, as the deploy section below defines it, and its seed ISO must be
+gone afterwards.
+
+First run, Dec 2, 2026, on Proxmox VE 9.2.24 (one node, one bridge, `vmbr1`), with an
+Administrator token, every existing guest in `PROXMOX_PROTECTED_VMIDS`, and each test VM
+deleted after its check:
+
+- Verified live: `list_os_images`; `deploy_ubuntu_vm` (ready in 30 s), `deploy_kali_vm`
+  (1.5 min including the download and repack) and `deploy_pdm_vm` (2.6 min; web UI answers,
+  cloud-init clean, apt clean). Each reported its address, SSH (or 8443) answered, and the seed
+  ISO was detached and deleted. A protected VMID and a name in use were refused.
+- Fixed in 2.18.1: Linux guests got no network (netplan name match), `vmbr0` was assumed, a
+  failed deploy left its VM and seed ISO behind, the PDM install failed on its repository key
+  and `grub-pc`, and tasks ending `WARNINGS: n` counted as failures.
+- Still open: `deploy_windows11_vm` creates the VM, but Windows Setup never started (42 minutes,
+  nothing written to disk, no guest agent). Most likely the Enter presses meant for "Press any
+  key to boot from CD" arrive before the prompt. Needs a look at the console, then a fix such as
+  pressing keys for longer or booting the ISO without the prompt.
+
+**3. Writes from v2.15.0 and v2.17.0 (one node)**
+
+- `set_cluster_options` with `migration` (the old `migration_type` and `migration_cidr` inputs too),
+  then restore the original value.
+- `refresh_node_apt_index` with `wait`; `add_node_apt_repository` and `set_node_apt_repository`
+  (enable, then disable again); `set_node_config` (notes, Wake-on-LAN MAC), then restore.
+- Options added in v2.15.0, each on a test guest: `sync-time-on-resume`, `with-conntrack-state`,
+  container `entrypoint` and `env`, backup `fleecing` and `pbs-change-detection-mode`,
+  `allow-identity-mismatch` on restore, firewall `nftables` and `forward` rules, notification
+  matcher `expression`, and token `regenerate` on a test token.
+- `node_suspendall` and `bulk_suspend_guests` with an explicit `vms` list of test guests.
+- Subscription key set, refresh and delete only on the nested node, never on a node with a real
+  subscription.
+
+First run, Dec 2, 2026, on Proxmox VE 9.2.24 (one node, cluster firewall off), with an
+Administrator token. Every setting went back to how it was, and the test guests (9101 to 9103)
+and their backups were deleted:
+
+- Verified live: `set_cluster_options` with `migration` and with the old `migration_type` and
+  `migration_cidr` inputs; `refresh_node_apt_index` with `wait`; `add_node_apt_repository`
+  (re-enabling the enterprise entry) and `set_node_apt_repository` (disabling it again);
+  `set_node_config` notes and Wake-on-LAN MAC; token `regenerate`; node firewall `nftables` and a
+  `forward` rule; container `entrypoint` and `env` (both survive a backup and restore); backup
+  `fleecing` and `pbs-change-detection-mode`, on a backup and on a backup job;
+  `bulk_suspend_guests` and `node_suspendall` with `vms`, which touched only the test VM.
+- Fixed in 2.18.2: `pos` on the five add-rule tools was ignored, because Proxmox puts every new
+  rule on top. The rule is now moved to `pos`. An option the node doesn't have now says so.
+- Needs Proxmox VE 9.3: `sync-time-on-resume`, `allow-identity-mismatch` and the notification
+  matcher `expression` aren't in 9.2.24's API, and the node refused each one. Their descriptions
+  now say so. After the node was upgraded to 9.3.1 (kernel 7.0.14-31), all three were verified
+  live: `sync-time-on-resume` on resume, rollback and starting a hibernated VM;
+  `allow-identity-mismatch` on a VM restore; and `expression` on creating and updating a
+  matcher. The `expression` format isn't in Proxmox's API docs, so its description now has an
+  example (2.18.3).
+- Not run: the subscription tools (nested node only) and `with-conntrack-state` (needs a second
+  node, step 4). Fleecing ran on a VM without disks, so it was accepted but had nothing to copy.
+
+**4. HA from v2.16.0 (needs a cluster of two or more nodes)**
+
+HA rules (create, update, delete), `migrate_ha_resource` and `relocate_ha_resource` on test guests.
+`set_node_maintenance`, `disarm_ha` and `arm_ha` change how the whole cluster behaves, so they run
+only on a throwaway cluster, for example two nested nodes, not on the production cluster.
+
+**5. Needs hardware or a second cluster**
+
+- `get_ceph_pool` (now reads `.../pool/{name}/status`) and the new Ceph pool options: needs a Ceph
+  cluster. A small one on nested nodes would do.
+- PDM cross-cluster migration (`pdm_pve_remote_migrate_guest`): needs the nested node added as a
+  second remote (item 4 in [ROADMAP-KERNEL.md](ROADMAP-KERNEL.md)).
+- The Proxmox VE 7.0 and 7.3 kernel comparison: item 4 in [ROADMAP-KERNEL.md](ROADMAP-KERNEL.md).
+
+### Proxmox VE 9 admin guide review
+
+**Status:** planned. From a read of the Proxmox VE Administration Guide (PVE 9.x, built
+2026-11-25) against the endpoints this server calls. Every API path below exists in Proxmox's published
+API schema. Items are in suggested order; effort is S (a few tools), M (a toolset area) or L.
+
+#### Fixes found while checking (shipped in v2.15.0)
+
+- **`set_cluster_options` sends keys the API doesn't have.** It offers `migration_cidr` and
+  `migration_type` and passes them to `PUT /cluster/options`, which takes one `migration` property
+  (`type=secure,network=<CIDR>`). Its schema also leaves out `replication`, `crs`, `ha`, `fencing`,
+  `token-policy`, `user-tag-access`, `consent-text`, `webauthn`, `u2f`, `bwlimit`, `mac_prefix`,
+  `http_proxy`, `console` and `location`, so an assistant never sets them.
+- **`get_ceph_pool` returns an index.** `GET /nodes/{node}/ceph/pool/{name}` is a directory index;
+  the pool's settings and usage are at `.../pool/{name}/status`.
+- **`get_node_scan` can't scan network storage.** It sends no `server`, `portal`, `username`,
+  `password` or `fingerprint`, so NFS, CIFS, PBS and iSCSI scans fail. Its type list names
+  `glusterfs` and `dir`, which aren't scan types, and leaves out `nvmeof`.
+- **`sdn.py` says it covers fabrics, controllers and IPAM.** It has no tools for any of them (see SDN
+  below).
+- **Options that pass through but aren't in the schemas.** Assistants fill in only what a schema lists,
+  so these go unused: `with-conntrack-state` on VM migrate, `sync-time-on-resume` on resume, start
+  and rollback, `entrypoint` and `env` on container create, `expression` on notification matchers,
+  `fleecing` and `pbs-change-detection-mode` on backup jobs, `regenerate` on token update,
+  `nftables` and the `forward` rule direction in the firewall, `failback` on HA resources,
+  `erasure-coding` on Ceph pools, and `allow-identity-mismatch` on restores.
+
+#### High availability (M)
+
+**Status:** shipped in v2.16.0: eleven tools in the `cluster` toolset, covered by unit tests; not yet run against a live cluster.
+
+Proxmox VE 9 deprecates HA groups in favour of HA rules, and this server only had `list_ha_groups`.
+
+- HA rules, node affinity and resource affinity: `/cluster/ha/rules`, `/cluster/ha/rules/{rule}`.
+- Move an HA-managed guest the HA way: `POST /cluster/ha/resources/{sid}/migrate` and `/relocate`.
+  A plain `migrate_vm` on an HA guest is overridden by the HA manager.
+- Manager state (fencing, watchdog, CRM and LRM): `GET /cluster/ha/status/manager_status`.
+- Maintenance: `PUT /nodes/{node}/maintenance`, and `POST /cluster/ha/status/arm-ha` /
+  `disarm-ha` to pause HA during network or corosync work. Destructive class.
+
+#### Backups and restores (S to M)
+
+- Retention with a dry run: `GET` (preview) and `DELETE` `/nodes/{node}/storage/{storage}/prunebackups`.
+- Coverage audit: `GET /cluster/backup-info/not-backed-up` and `/cluster/backup/{id}/included_volumes`.
+- Look inside a backup before restoring: `GET /nodes/{node}/vzdump/extractconfig`.
+- Single-file restore from Proxmox Backup Server: `.../storage/{storage}/file-restore/list` and
+  `/download`. "Get me last night's /etc/nginx/nginx.conf."
+- Protect a backup or add notes: `PUT .../storage/{storage}/content/{volume}` (`protected`, `notes`).
+- Check alerts arrive: `POST /cluster/notifications/targets/{name}/test`; read and update single SMTP
+  and webhook endpoints.
+
+#### Node updates and host (S)
+
+**Status:** shipped in v2.17.0, in the `nodes` and `cluster` toolsets; not yet run against a live node.
+
+Shared with [ROADMAP-KERNEL.md](ROADMAP-KERNEL.md), item 1.
+
+- `GET /nodes/{node}/apt/versions`, `GET /nodes/{node}/apt/history` ("what changed before it broke?"),
+  `GET/POST/PUT /nodes/{node}/apt/repositories`, and `POST /nodes/{node}/apt/update` to refresh the index.
+- Subscription key set, refresh and remove: `PUT/POST/DELETE /nodes/{node}/subscription`.
+- Write node settings (Wake-on-LAN MAC, boot delay, ballooning target, ACME domains, notes):
+  `PUT /nodes/{node}/config`. `wakeonlan` can't work until the MAC is set.
+- Bulk suspend: `POST /nodes/{node}/suspendall` and `/cluster/bulk-action/guest/suspend`.
+
+#### Replication and cluster membership (S, reads first)
+
+- Replication run state: `GET /nodes/{node}/replication/{id}/status` and `/log`, and
+  `POST .../schedule_now` to sync before a migration. Today only the job definitions are covered.
+- Cluster membership: `GET /cluster/config/nodes`, `/cluster/config/totem`, `/cluster/config/qdevice`
+  (is the third vote alive on a two-node cluster?) and `GET /cluster/config/join`. Creating, joining
+  and removing nodes (`POST /cluster/config`, `POST /cluster/config/join`,
+  `DELETE /cluster/config/nodes/{node}`) come later, as destructive tools.
+
+#### Passthrough and CPU models (S to M)
+
+- Devices: `GET /nodes/{node}/hardware/pci`, `.../pci/{id}/mdev`, `/hardware/usb`.
+  `get_node_hardware` only reads the index today.
+- Cluster resource mappings for PCI, USB and directories (virtiofs): `/cluster/mapping/{pci,usb,dir}`.
+- Custom CPU models for mixed clusters: `/cluster/qemu/custom-cpu-models`.
+- QEMU capabilities: `GET /nodes/{node}/capabilities/qemu/cpu`, `/cpu-flags` and `/machines`, to
+  find guests pinned to machine versions that QEMU is retiring.
+
+#### Storage: SAN, NVMe over Fabrics, OCI and imports (M)
+
+- SAN and multipath health: `GET /cluster/san/status`, `/nodes/{node}/san`, and multipath entries
+  at `/cluster/multipath/wwid`.
+- NVMe over Fabrics: storage type `nvmeof`, `GET /nodes/{node}/scan/nvmeof`,
+  `/nodes/{node}/san/nvmeof` and its controllers.
+- OCI images as containers: `POST /nodes/{node}/storage/{storage}/oci-registry-pull` and
+  `GET /nodes/{node}/query-oci-repo-tags` ("run nginx as a container").
+- Import from VMware ESXi or OVA: `GET .../storage/{storage}/import-metadata`, then create the VM
+  from it. `import_vm_disk` handles single disks only.
+
+#### Ceph (S)
+
+- Safety before stopping or destroying an OSD: `GET /nodes/{node}/ceph/cmd-safety` (`ok-to-stop`).
+- OSD detail and scrub: `.../ceph/osd/{osdid}/metadata`, `/lv-info`, `POST .../scrub`.
+- CRUSH rules `GET .../ceph/rules`, first-time setup `POST .../ceph/init`, CephFS destroy, and
+  erasure-coded pools.
+
+#### SDN (M to L)
+
+The server covers zones, VNets, subnets and apply.
+
+- Controllers (EVPN, BGP, ISIS): `/cluster/sdn/controllers`. EVPN zones need one.
+- IPAM and IP mappings: `/cluster/sdn/ipams`, `.../ipams/{ipam}/status`,
+  `/cluster/sdn/vnets/{vnet}/ips` ("what address did CT 105 get?").
+- DNS plugins `/cluster/sdn/dns`; subnet update; a safe change window with `/cluster/sdn/lock`
+  and `POST /cluster/sdn/rollback`.
+- VNet firewall: `/cluster/sdn/vnets/{vnet}/firewall/rules` and `/options`.
+- Later (L): fabrics (OpenFabric, OSPF, WireGuard) under `/cluster/sdn/fabrics` with per-node
+  status, and BGP prefix lists and route maps.
+
+#### Access and firewall (S)
+
+- "Why does this token get a 403?": `GET /access/permissions?userid=&path=`.
+- Unlock a user locked out of two-factor: `PUT /access/users/{userid}/unlock-tfa`; edit a TFA entry.
+- Update rules in place at node, guest and security-group level (today only cluster rules; elsewhere
+  it's delete and re-add, which shifts positions). Edit IP set entries. Guest IP sets and aliases.
+- Realm sync job create, update and delete (`/cluster/jobs/realm-sync/{id}`).
+
+#### Guests (S)
+
+- More guest agent calls: `fstrim`, `fsfreeze-*`, `file-read`, `file-write`, `get-users`, `info`.
+- Container addresses without an agent: `GET /nodes/{node}/lxc/{vmid}/interfaces`.
+- Cross-cluster migration straight to Proxmox VE: `POST .../{qemu,lxc}/{vmid}/remote_migrate` (today
+  only through the `pdm` toolset).
+- A guarded "clear stale lock" tool (`PUT .../config` with `delete=lock`), which checks for running
+  tasks first.
+- Metrics: get and update a metric server, the `opentelemetry` type, and `GET /cluster/metrics/export`.
+
+#### Not reachable through the API
+
+These stay as documentation, not tools: `proxmox-boot-tool` (kernel pin, ESP), `apt full-upgrade`,
+corosync.conf edits and `pvecm qdevice setup`, ZFS pool and dataset administration, `pveceph install`
+and Ceph key rotation, `pve-firewall simulate`, `pct enter/exec/push/pull`, and interactive
+consoles (`termproxy`, `vncshell`), which aren't usable over MCP.
 
 ### Deploy an OS by asking: Ubuntu, Kali, Windows 11 and PDM
 
@@ -520,6 +775,62 @@ each with its reason. QEMU and LXC versions of the same call share one tool with
 | POST | `/subscriptions/revert-pending-clear` | 3 | subscription key pool |
 
 </details>
+
+### Ideas from comparing other Proxmox MCP servers
+
+**Status:** started. Found on Dec 4, 2026, by comparing this server with another Proxmox MCP
+server written in Go. Nothing here was copied; these are gaps in what we ship today. Sizes follow
+the convention above (S, M, L). `dry_run`, certificate pinning and the deny list are done
+(Unreleased), covered by unit tests; not yet run against a live node.
+
+**Safety and trust**
+
+- **`dry_run` on every write tool (M).** Done, as one `dry_run` tool that takes a write tool's
+  name and arguments (an input on all 222 write tools would have cost about 11k tokens a turn;
+  `dry_run: true` on the tool itself is accepted too). The tool runs to its first write and
+  returns that request with secrets redacted; for a settings change (a PUT, or a POST to `.../config`) it also
+  reads the current values and lists the keys that would change. Argument checks, protected
+  guests and roles still apply, and the audit log records `dry_run`. Left out: the six `deploy_*`
+  tools, which download images and build seed ISOs before their first API call. The five
+  add-rule tools show only the first request when `pos` is set (the move that follows is built
+  from its result), and say so. Live check still to do: compare a dry run's `changes` with the
+  web UI on a VM config, cluster options and a firewall rule.
+- **TLS certificate pinning (S).** Done: `PROXMOX_TLS_FINGERPRINT` and `PDM_TLS_FINGERPRINT`. The
+  SHA-256 fingerprint is checked right after the handshake on every new connection, before a
+  request (or token) is written, and through an HTTPS proxy too. Tested against a local TLS server.
+- **Finer write gates (M).** Done (3.0): `PROXMOX_NO_DELETE`, `PROXMOX_NO_GUEST_EXEC`,
+  `PROXMOX_NO_SECRETS` and `PROXMOX_NO_POWER`, each enforced by tool name and again on the API
+  request. The server itself stays read-write by default; the Claude Desktop bundle starts
+  read-only.
+- **TLS checked by default (S).** Done (3.0): no TLS setting means the server won't start, and the
+  error shows the node's fingerprint.
+- **Untrusted text in results (S).** Done (3.0): MCP instructions, a note naming free-text fields,
+  quoted warnings for text that addresses an AI, invisible Unicode removed.
+- **Deny list for single tools (S).** Done: `PROXMOX_DENY_TOOLS` takes names and shell-style
+  patterns; an entry that matches no tool stops the server at startup.
+
+**Keeping the model's context small**
+
+- **`search`, `fields` and `limit` on every list tool (S to M).** Check which list tools already
+  have them. With 371 Proxmox VE tools, large cluster listings are the main source of wasted
+  context.
+- **Address a guest by VMID alone (S).** Look up the node from the VMID so the model does not need
+  node names. Check how many tools still require `node`.
+
+**Install**
+
+- **One-click Claude Desktop bundle (S).** Done (3.0): `scripts/build_mcpb.py` builds a `uv`-type
+  bundle with a settings form, attached to each release with a provenance attestation. Still to
+  do: install it in Claude Desktop by hand and check the form.
+- **Homebrew formula (S).** Lowers the barrier for people who do not use `uv` or Docker.
+
+**Docs**
+
+- **Generated tool reference and a docs site (M).** Tool reference done (3.0):
+  `docs/TOOLS.md` is generated from the registry, and a test fails when it or the README's counts
+  drift. A docs site is still open. The count mismatch noted on Dec 4
+  (346 against 340) was already fixed in 2.18.4's docs: the README, the tile map and the
+  registry all say 371.
 
 ## Done
 

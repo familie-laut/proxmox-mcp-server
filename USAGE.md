@@ -254,6 +254,16 @@ program in `command` and each argument separately in `args`. Use
 `vm_agent_exec_status` with the returned PID to check whether the process has
 exited and read its stdout and stderr.
 
+The guest agent runs the program directly, without a shell, so `command` must
+name the program alone: `command` `df` with `args` `["-h", "/"]`, not
+`command` `df -h /`. The server refuses the unsplit form and says how to split
+it. For pipes, redirects or shell quoting, run the shell yourself: `command`
+`/bin/sh` with `args` `["-c", "docker ps | head -n 5"]`.
+
+Keep `command`, `args` and `input-data` to ASCII. Proxmox VE can't pass other
+characters to the guest agent (an em-dash or curly quote garbles the request and
+can leave the agent unresponsive), so the server refuses them before sending.
+
 For example, to list the highest-CPU processes in a Windows VM, run
 `powershell.exe` with the following `args`:
 
@@ -703,7 +713,7 @@ List all storage devices with capacity and usage
 
 ### Complete Tool List
 
-The MCP server provides 341 tools across 14 API areas (see the [README](README.md#proxmox-ve-api-coverage) for the full coverage table). This reference covers the core tools for everyday use:
+The MCP server provides 341 tools across 14 API areas (see the [README](README.md#tools) for the full coverage table). This reference covers the core tools for everyday use:
 
 #### Node Tools (2)
 - `list_nodes` - List all cluster nodes

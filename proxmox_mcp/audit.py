@@ -28,8 +28,10 @@ _lock = threading.Lock()
 # Fields whose names don't look secret but carry secrets for these tools.
 _TOOL_SECRETS: dict[str, frozenset[str]] = {
     "upload_node_custom_cert": frozenset({"key"}),  # TLS private key
+    "set_node_subscription_key": frozenset({"key"}),  # subscription key
     "create_acme_plugin": frozenset({"data"}),  # DNS API credentials
     "update_acme_plugin": frozenset({"data"}),
+    "setup_acme_cloudflare": frozenset({"data"}),  # its plugin write carries the Cloudflare token
     "create_webhook_endpoint": frozenset({"header"}),  # may hold Authorization headers
     "vm_agent_exec": frozenset({"input-data"}),  # stdin, often a password or key
     "lxc_console_login": frozenset({"secret_ref"}),

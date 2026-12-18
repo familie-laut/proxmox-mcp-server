@@ -196,7 +196,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "node": NODE,
-                "vmid": OPT_INT("VM/CT ID to backup"),
+                "vmid": OPT_INT("VM/CT ID to backup. Leave it out with all, exclude or pool"),
                 "storage": OPT_STR("Target storage ID for backup"),
                 "mode": OPT_STR("Backup mode: snapshot, suspend, or stop"),
                 "compress": OPT_STR("Compression: 0 (none), lzo, gzip, or zstd"),
@@ -211,6 +211,14 @@ TOOLS = [
                 "pigz": OPT_INT("Use pigz for gzip compression with N cores"),
                 "remove": OPT_BOOL("Remove old backups according to prune policy"),
                 "all": OPT_BOOL("Backup all guests"),
+                "fleecing": OPT_STR("VMs only: fleecing, e.g. enabled=1,storage=local-lvm, so a slow backup target doesn't stall the guest"),
+                "pbs-change-detection-mode": OPT_STR("Containers to Proxmox Backup Server: legacy, data or metadata"),
+                "exclude": OPT_STR("Comma-separated VMIDs to skip (with all=true)"),
+                "tmpdir": OPT_STR(
+                    "Local temporary directory, e.g. /var/tmp. Unprivileged containers need it when the "
+                    "target is NFS/CIFS, where their mapped root user cannot write"
+                ),
+                "notification-mode": OPT_STR("auto, legacy-sendmail, or notification-system"),
             },
             "required": ["node"],
         },
@@ -232,6 +240,7 @@ TOOLS = [
                 "bwlimit": OPT_INT("Bandwidth limit in KB/s"),
                 "pool": OPT_STR("Resource pool"),
                 "live-restore": OPT_BOOL("Start VM immediately and restore in background"),
+                "allow-identity-mismatch": OPT_BOOL("Allow overwriting a guest with a backup of a different guest (its identity 'uid' differs); the guest keeps its own uid. Proxmox VE 9.3 or later"),
             },
             "required": ["node", "vmid", "archive"],
         },
@@ -260,6 +269,7 @@ TOOLS = [
                 "bwlimit": OPT_INT("Bandwidth limit in KB/s"),
                 "pool": OPT_STR("Resource pool"),
                 "unprivileged": OPT_BOOL("Override the backup's unprivileged setting"),
+                "allow-identity-mismatch": OPT_BOOL("Allow overwriting a guest with a backup of a different guest (its identity 'uid' differs); the guest keeps its own uid. Proxmox VE 9.3 or later"),
                 "rootfs": OPT_STR(
                     "Root disk instead of the backed-up one: STORAGE:SIZE_GIB[,options] "
                     "(e.g. local-lvm:16), or just a size in GiB on `storage`. Required with any mpN"
@@ -276,6 +286,18 @@ TOOLS = [
     },
 ]
 
+
+
+def check_backup_selection(args: dict[str, Any]) -> None:
+    """Refuse vmid with all, exclude or pool before the call: vzdump rejects the pair anyway."""
+    if not args.get("vmid"):
+        return
+    clash = [k for k in ("all", "exclude", "pool") if args.get(k)]
+    if clash:
+        raise ValueError(
+            f"vmid conflicts with {', '.join(clash)}: give vmid for chosen guests, "
+            "or all (with exclude to skip some) or pool, not both"
+        )
 
 async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
     if name == "list_storage":
@@ -338,6 +360,7 @@ async def handle(name: str, args: dict[str, Any], client: ProxmoxClient) -> Any:
         return await client.post(f"/nodes/{args['node']}/storage/{args['storage']}/download-url", data)
 
     elif name == "backup_vm":
+        check_backup_selection(args)
         node = args["node"]
         data = {k: v for k, v in args.items() if k != "node"}
         return await client.post(f"/nodes/{node}/vzdump", data)
